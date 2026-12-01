@@ -40,12 +40,15 @@ RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 # Copy application code
 COPY . .
 
-# Mount point for an operator-supplied config override (/app/config/db.env);
-# created before the user switch so it exists in the image.
-RUN mkdir -p /app/config
-
 # Create non-root user
 RUN adduser --system --group appuser
+
+# Location of the operator-supplied config override (/app/config/db.env).
+# Owned by the app user and closed to others: where the platform can neither
+# mount a file nor inject environment variables, the operator creates db.env
+# at run time from a shell inside the container and calls /dbcheck?reload=1.
+# The credential then lives only in the running container, never in the image.
+RUN mkdir -p /app/config && chown appuser:appuser /app/config && chmod 700 /app/config
 USER appuser
 
 # Port 5001: the container port of the AGRARIAN Testbed 2 (DLR) convention -

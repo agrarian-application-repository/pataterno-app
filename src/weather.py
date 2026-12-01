@@ -14,12 +14,20 @@ they are not an agronomic prescription.
 
 `compute_windows` is a pure function of the hourly series, so it is tested
 without the network; `get_window` adds the fetch and a short cache.
+
+Some nodes carry HTTPS traffic but drop DNS on port 53 (seen on Testbed 2), so
+the forecast host cannot be resolved the usual way. `fetch_forecast` then asks
+a resolver over HTTPS for the address and connects to it, still checking the
+certificate against the host name.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -28,6 +36,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+# Resolvers reachable by address on port 443, used only when the system
+# resolver gives no answer. Override with WEATHER_DOH_URLS (comma-separated);
+# an empty value disables the fallback.
+DOH_URLS = ("https://1.1.1.1/dns-query", "https://8.8.8.8/resolve")
+_DNS_VERDICT_S = 600.0
+_dns_state: dict = {"ok": None, "at": 0.0}
 HOURLY_VARS = (
     "temperature_2m",
     "precipitation",
@@ -166,9 +181,99 @@ def fetch_forecast(lat: float, lon: float, hours: int = 96, timeout: float = 8.0
             "wind_speed_unit": "kmh",
         }
     )
-    req = urllib.request.Request(f"{OPEN_METEO_URL}?{query}", headers={"User-Agent": "pataterno-app"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    url = f"{OPEN_METEO_URL}?{query}"
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if system_dns_works(host):
+        req = urllib.request.Request(url, headers={"User-Agent": "pataterno-app"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        data["_resolved_via"] = "system"
+        return data
+    address = resolve_over_https(host)
+    if address is None:
+        raise OSError(f"cannot resolve {host}: no answer from the system resolver or over HTTPS")
+    data = _get_json_at(url, address, timeout)
+    data["_resolved_via"] = "dns-over-https"
+    return data
+
+
+def system_dns_works(host: str, wait: float = 3.0) -> bool:
+    """Does the system resolver answer for `host` within `wait` seconds?
+
+    getaddrinfo ignores socket timeouts and, with a cluster search list, can
+    block for a minute when port 53 is dropped. So it runs in a helper thread,
+    and the verdict is remembered for ten minutes.
+    """
+    now = time.time()
+    if _dns_state["ok"] is not None and now - _dns_state["at"] < _DNS_VERDICT_S:
+        return bool(_dns_state["ok"])
+    answer: list[bool] = []
+
+    def probe() -> None:
+        try:
+            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            answer.append(True)
+        except OSError:
+            answer.append(False)
+
+    thread = threading.Thread(target=probe, daemon=True)
+    thread.start()
+    thread.join(wait)
+    ok = bool(answer and answer[0])
+    _dns_state.update(ok=ok, at=now)
+    return ok
+
+
+def _doh_urls() -> tuple:
+    raw = os.getenv("WEATHER_DOH_URLS")
+    if raw is None:
+        return DOH_URLS
+    return tuple(u.strip() for u in raw.split(",") if u.strip())
+
+
+def resolve_over_https(host: str, timeout: float = 5.0) -> str | None:
+    """The IPv4 address of `host` from a DNS-over-HTTPS resolver, or None."""
+    for base in _doh_urls():
+        url = f"{base}?{urllib.parse.urlencode({'name': host, 'type': 'A'})}"
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/dns-json", "User-Agent": "pataterno-app"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                doc = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001 - try the next resolver
+            continue
+        for answer in doc.get("Answer") or []:
+            if answer.get("type") == 1 and answer.get("data"):
+                return str(answer["data"])
+    return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS to a known address; the certificate is still checked against the host name."""
+
+    def __init__(self, host: str, address: str, timeout: float):
+        self._tls = ssl.create_default_context()
+        super().__init__(host, timeout=timeout, context=self._tls)
+        self._address = address
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+
+
+def _get_json_at(url: str, address: str, timeout: float) -> dict:
+    parts = urllib.parse.urlsplit(url)
+    conn = _PinnedHTTPSConnection(parts.hostname or "", address, timeout)
+    try:
+        conn.request("GET", f"{parts.path}?{parts.query}", headers={"User-Agent": "pataterno-app"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise OSError(f"HTTP {resp.status} from {parts.hostname}")
+        return json.loads(body.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 _cache: dict = {}
@@ -204,6 +309,7 @@ def get_window(lat: float | None = None, lon: float | None = None, refresh: bool
         "location": {"lat": lat, "lon": lon, "timezone": data.get("timezone")},
         "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "fetch_ms": round((time.perf_counter() - started) * 1000, 1),
+        "resolved_via": data.get("_resolved_via", "system"),
         "horizon_hours": len(hourly.get("time", [])),
         **result,
         "hourly": {k: hourly.get(k) for k in ("time", "precipitation", "precipitation_probability", "wind_speed_10m", "temperature_2m")},

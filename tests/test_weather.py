@@ -83,3 +83,101 @@ def test_dashboard_shows_live_window_outside_i18n():
     assert "13/10 08:00–10:00" in page
     # the real times must not sit inside a data-i18n span (setLang would erase them)
     assert 'data-i18n="window_text"' not in page
+
+
+# --- forecast host resolved over HTTPS when the node drops DNS (Testbed 2) ---
+
+
+class _FakeResponse:
+    def __init__(self, doc):
+        self._doc = doc
+
+    def read(self):
+        import json
+
+        return json.dumps(self._doc).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_resolve_over_https_reads_the_a_record(monkeypatch):
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        # a CNAME (type 5) first, as real answers often have, then the A record
+        return _FakeResponse({"Status": 0, "Answer": [
+            {"name": "api.example.org", "type": 5, "data": "edge.example.org."},
+            {"name": "edge.example.org", "type": 1, "data": "203.0.113.7"},
+        ]})
+
+    monkeypatch.delenv("WEATHER_DOH_URLS", raising=False)
+    monkeypatch.setattr(weather.urllib.request, "urlopen", fake_urlopen)
+    assert weather.resolve_over_https("api.example.org") == "203.0.113.7"
+    assert seen[0].startswith("https://1.1.1.1/dns-query?") and "name=api.example.org" in seen[0]
+
+
+def test_resolve_over_https_tries_the_next_resolver_then_gives_up(monkeypatch):
+    calls = []
+
+    def failing(req, timeout=None):
+        calls.append(req.full_url)
+        raise OSError("unreachable")
+
+    monkeypatch.delenv("WEATHER_DOH_URLS", raising=False)
+    monkeypatch.setattr(weather.urllib.request, "urlopen", failing)
+    assert weather.resolve_over_https("api.example.org") is None
+    assert len(calls) == len(weather.DOH_URLS)
+
+    monkeypatch.setenv("WEATHER_DOH_URLS", "")  # empty disables the fallback
+    calls.clear()
+    assert weather.resolve_over_https("api.example.org") is None
+    assert calls == []
+
+
+def test_fetch_uses_the_https_resolver_when_system_dns_is_silent(monkeypatch):
+    got = {}
+
+    def fake_get_json_at(url, address, timeout):
+        got.update(url=url, address=address)
+        return {"timezone": "Europe/Rome", "hourly": _hourly()}
+
+    monkeypatch.setattr(weather, "system_dns_works", lambda host, wait=3.0: False)
+    monkeypatch.setattr(weather, "resolve_over_https", lambda host, timeout=5.0: "203.0.113.7")
+    monkeypatch.setattr(weather, "_get_json_at", fake_get_json_at)
+    data = weather.fetch_forecast(40.33, 15.61)
+    assert data["_resolved_via"] == "dns-over-https"
+    assert got["address"] == "203.0.113.7"
+    assert got["url"].startswith(weather.OPEN_METEO_URL + "?")
+
+    weather._cache.clear()
+    doc = weather.get_window(refresh=True)
+    assert doc["available"] is True and doc["resolved_via"] == "dns-over-https"
+    weather._cache.clear()
+
+
+def test_fetch_reports_when_no_resolver_answers(monkeypatch):
+    monkeypatch.setattr(weather, "system_dns_works", lambda host, wait=3.0: False)
+    monkeypatch.setattr(weather, "resolve_over_https", lambda host, timeout=5.0: None)
+    weather._cache.clear()
+    doc = weather.get_window(refresh=True)
+    assert doc["available"] is False and "cannot resolve" in doc["error"]
+
+
+def test_system_dns_verdict_is_remembered(monkeypatch):
+    calls = []
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        calls.append(host)
+        raise OSError("no dns")
+
+    monkeypatch.setattr(weather.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setitem(weather._dns_state, "ok", None)
+    assert weather.system_dns_works("api.example.org", wait=1.0) is False
+    assert weather.system_dns_works("api.example.org", wait=1.0) is False
+    assert calls == ["api.example.org"]  # second answer came from the remembered verdict
+    weather._dns_state.update(ok=None, at=0.0)

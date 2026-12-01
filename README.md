@@ -32,7 +32,7 @@ This demo exercises the full AGRARIAN application pipeline described in the Deve
 | POST | `/images/package` | P1: the candidate crops (JPEG, base64) -> classified here -> detections |
 | POST | `/images/preview` | P2: low-resolution frame preview (sent only when the link has room) |
 | GET | `/alerts` | One record per frame (summary, crops, detections) with its timing fields (KPI-2 instrumentation) |
-| GET | `/weather/window` | Rain-free treatment windows over the next 96 h (Open-Meteo forecast for the field) |
+| GET | `/weather/window` | Rain-free treatment windows over the next 96 h (Open-Meteo forecast for the field); on a node that drops DNS (port 53) the host is resolved over HTTPS, reported as `resolved_via`) |
 
 `/readings/latest`, `/detections`, `/stations` and `/dashboard` read from the
 database when it is reachable and fall back to the built-in demo data
@@ -124,6 +124,22 @@ development) → environment → `/app/config/db.env` (operator-mounted override
 To supply the credential, copy `config/db.env.example` and either save it as
 `.env` in the repo root (local development) or mount it at `/app/config/db.env`
 (portal / Kubernetes); `docker run -e DB_PASSWORD=...` works too.
+
+Where the platform can neither mount a file nor inject environment variables
+(the Agrarian Portal deploy form has no such field), create the file at run
+time from a shell inside the running container. `/app/config` belongs to the
+app user and is closed to others, and `reload=1` makes the running app read it
+without a restart:
+
+```bash
+read -rs PW && umask 077 && printf 'DB_PASSWORD=%s
+' "$PW" > /app/config/db.env && unset PW
+curl -s 'localhost:5001/dbcheck?reload=1'      # verdict db_ok
+curl -s -X POST localhost:5001/dbcheck/write   # the proof row
+```
+
+The credential then exists only in that running container: it is not in the
+image, and it has to be entered again if the container is recreated.
 
 Running **without** a credential is a supported mode, not a failure: the app
 starts normally, serves its mock data, and `/dbcheck` still performs its
